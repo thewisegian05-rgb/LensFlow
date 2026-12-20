@@ -16,6 +16,7 @@ import {
   unmarkDeleting,
   usePendingDeletes,
 } from "../lib/pendingDeletes";
+import { markEventsCompleted, syncClientStatus } from "../lib/eventCompletion";
 import {
   getEventCategory,
   CATEGORY_HEX,
@@ -65,6 +66,43 @@ const getCategoryStyle = (event) => {
   };
 };
 
+// Badge that mirrors the event's stage in the Workflow page
+// (Shoot done, Editing, Edit ready, Delivered, Completed).
+const STAGE_BADGES = {
+  "shoot-completed": {
+    label: "Shoot done",
+    cls: "bg-violet-500/10 text-violet-400",
+  },
+  editing: {
+    label: "Editing",
+    cls: "bg-orange-500/10 text-orange-400",
+  },
+  "edit-complete": {
+    label: "Edit ready",
+    cls: "bg-indigo-500/10 text-indigo-400",
+  },
+  delivered: {
+    label: "Delivered",
+    cls: "bg-teal-500/10 text-teal-400",
+  },
+  completed: {
+    label: "Completed",
+    cls: "bg-emerald-500/10 text-emerald-400",
+  },
+};
+
+const getStageBadge = (event) => {
+  const badge = STAGE_BADGES[event.workflowStage];
+  if (badge) return badge;
+
+  // Older events finished before the workflow existed.
+  if (event.status === "completed") {
+    return { label: "Done", cls: "bg-emerald-500/10 text-emerald-400" };
+  }
+
+  return null;
+};
+
 // =========================================================
 // COMPACT EVENT LIST (Today's Events / Coming Events)
 // =========================================================
@@ -108,6 +146,7 @@ function EventList({
             const category = getEventCategory(event);
             const categoryLabel = CATEGORY_LABELS[category] || event.category;
             const isLeaving = leavingIds?.has(event.id);
+            const stageBadge = getStageBadge(event);
 
             return (
               <button
@@ -142,9 +181,11 @@ function EventList({
                   </p>
                 </div>
 
-                {event.status === "completed" && (
-                  <span className="flex-shrink-0 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-400">
-                    Done
+                {stageBadge && (
+                  <span
+                    className={`flex-shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${stageBadge.cls}`}
+                  >
+                    {stageBadge.label}
                   </span>
                 )}
               </button>
@@ -401,6 +442,8 @@ function SchedulePage() {
         }),
         project_id: row.project_id,
         status: row.status,
+        // Where the event is in the Workflow page (null until it is moved).
+        workflowStage: row.workflow_stage || null,
         // Per-event fee, now actually persisted (see addOrUpdateEvent
         // below) instead of only living on the client record.
         talentFee: Number(row.talent_fee) || 0,
@@ -762,33 +805,27 @@ function SchedulePage() {
   // COMPLETE EVENT -> ADVANCE LINKED PROJECT
   // =========================================================
 
+  // Completing here means the same thing as the Completed stage in Workflow,
+  // so the event shows as completed on every page.
   const handleCompleteEvent = async (event) => {
-    if (!event.project_id) return;
-
-    const { error: eventError } = await supabase
-      .from("schedule_events")
-      .update({ status: "completed" })
-      .eq("id", event.id);
-
-    if (eventError) {
-      console.error("Failed to mark event complete:", eventError.message);
-      return;
-    }
-
-    const { error: projectError } = await supabase
-      .from("projects")
-      .update({ stage: "shoot-completed" })
-      .eq("id", event.project_id);
-
-    if (projectError) {
-      console.error(
-        "Failed to advance linked project:",
-        projectError.message
+    // Same rule as the Workflow page: not before the event date.
+    if (formatDateForInput(event.start) > formatDateForInput(new Date())) {
+      window.alert(
+        `"${event.title}" is scheduled for a later date, so it can't be completed yet.`
       );
       return;
     }
 
+    const { error } = await markEventsCompleted([event.id]);
+
+    if (error) {
+      console.error("Failed to mark event complete:", error.message);
+      return;
+    }
+
+    await syncClientStatus(event.clientId);
     await fetchEvents();
+    await fetchClients();
 
     setDetailsOpen(false);
     setSelectedEvent(null);

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { useOutletContext, useLocation, useNavigate } from "react-router-dom";
 import { supabase } from "../lib/supabaseClient";
+import { markEventsCompleted, syncClientStatus } from "../lib/eventCompletion";
 
 import ClientCard from "../components/Clients/ClientCard.jsx";
 import ClientList from "../components/Clients/ClientList.jsx";
@@ -26,10 +27,20 @@ const VIEW_TYPE_STORAGE_KEY = "clients:viewType";
 // Must match the longest delete animation duration in ClientPageAnimations.css
 const DELETE_ANIM_MS = 500;
 
-// Event statuses come from the Workflow tab (schedule_events.status).
+// Event statuses come from schedule_events.status, and the Workflow tab
+// stage comes from schedule_events.workflow_stage.
 const statusOf = (event) => String(event?.status || "").toLowerCase();
-// "Completed" is the last Workflow stage (after Delivered).
-const isCompleted = (event) => statusOf(event) === "completed";
+
+// An event is only finished when it reaches the LAST Workflow stage
+// ("Completed", after Delivered). Note that schedule_events.status is already
+// set to "completed" when the shoot itself is done ("Shoot Completed"), so
+// the status alone is not enough. Events that never went through the
+// Workflow tab fall back to the status.
+const isCompleted = (event) =>
+  event?.workflowStage
+    ? event.workflowStage === "completed"
+    : statusOf(event) === "completed";
+
 const isCancelled = (event) => statusOf(event) === "cancelled";
 
 // A client counts as "completed" when their project status says so.
@@ -137,6 +148,7 @@ function ClientPage() {
         start_time,
         end_time,
         status,
+        workflow_stage,
         project_id
       `
       )
@@ -167,6 +179,9 @@ function ClientPage() {
           end: event.end_time,
 
           status: event.status,
+
+          // Where the event is in the Workflow tab
+          workflowStage: event.workflow_stage || null,
         }));
 
       // Events that still need work (not completed, not cancelled)
@@ -188,7 +203,8 @@ function ClientPage() {
         null;
 
       // Keep the Client tab in sync with the Workflow tab:
-      // when every (non-cancelled) event is completed, the client is Completed.
+      // when every (non-cancelled) event has reached the Completed stage,
+      // the client is Completed.
       const countedProjects = projects.filter((p) => !isCancelled(p));
       const allDelivered =
         countedProjects.length > 0 && countedProjects.every(isCompleted);
@@ -200,7 +216,14 @@ function ClientPage() {
         contact: row.contact,
         email: row.email,
 
-        projectStatus: allDelivered ? "Completed" : row.project_status,
+        // The events decide. A stale "Completed" saved on the client is
+        // ignored while some of their events are still open.
+        projectStatus: allDelivered
+          ? "Completed"
+          : countedProjects.length > 0 &&
+              String(row.project_status || "").toLowerCase() === "completed"
+            ? "Ongoing"
+            : row.project_status,
         talentFee: row.talent_fee,
         initials: row.initials,
 
@@ -366,18 +389,40 @@ function ClientPage() {
   // The client moves into the "Completed Clients" section right away, and the
   // status is also saved to the database so the page's background refresh
   // (every 15 seconds) doesn't move it back.
+  //
+  // Completing a client completes their events too (the ones whose date has
+  // arrived), so Schedule and Workflow show them as completed as well.
+  // Events still in the future stay open, and the client stays Ongoing until
+  // those are done.
   const handleCompleteClient = async (id) => {
-    setClients((previousClients) =>
-      previousClients.map((client) =>
-        client.id === id ? { ...client, projectStatus: "Completed" } : client
-      )
+    const client = clients.find((c) => c.id === id);
+    const events = (client?.projects || []).filter((p) => !isCancelled(p));
+
+    const endOfToday = new Date();
+    endOfToday.setHours(23, 59, 59, 999);
+
+    const toComplete = events.filter(
+      (p) => !isCompleted(p) && new Date(p.start) <= endOfToday
     );
 
-    setSelectedClient((previousClient) =>
-      previousClient?.id === id
-        ? { ...previousClient, projectStatus: "Completed" }
-        : previousClient
+    const stillOpen = events.filter(
+      (p) => !isCompleted(p) && !toComplete.some((c) => c.id === p.id)
     );
+
+    // Show the change right away when nothing is left open.
+    if (stillOpen.length === 0) {
+      setClients((previousClients) =>
+        previousClients.map((c) =>
+          c.id === id ? { ...c, projectStatus: "Completed" } : c
+        )
+      );
+
+      setSelectedClient((previousClient) =>
+        previousClient?.id === id
+          ? { ...previousClient, projectStatus: "Completed" }
+          : previousClient
+      );
+    }
 
     const {
       data: { user },
@@ -385,17 +430,29 @@ function ClientPage() {
 
     if (!user) return;
 
-    const { error } = await supabase
-      .from("clients")
-      .update({ project_status: "Completed" })
-      .eq("id", id)
-      .eq("user_id", user.id);
+    if (events.length === 0) {
+      // A client with no events: just save their status.
+      const { error } = await supabase
+        .from("clients")
+        .update({ project_status: "Completed" })
+        .eq("id", id)
+        .eq("user_id", user.id);
 
-    if (error) {
-      console.error("Failed to mark client as completed:", error.message);
-      // Show what the database really has.
-      fetchClients({ silent: true });
+      if (error) {
+        console.error("Failed to mark client as completed:", error.message);
+      }
+    } else {
+      const { error } = await markEventsCompleted(toComplete.map((p) => p.id));
+
+      if (error) {
+        console.error("Failed to complete the client's events:", error.message);
+      } else {
+        await syncClientStatus(id);
+      }
     }
+
+    // Show what the database really has.
+    fetchClients({ silent: true });
   };
 
   // Filter clients based on search term or selected category

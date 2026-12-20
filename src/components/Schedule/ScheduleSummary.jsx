@@ -69,16 +69,88 @@ function ScheduleSummary({ events = [] }) {
   // real service category, so it only shows up once something actually
   // lands in it. Order follows CATEGORY_KEYS so the row is stable
   // instead of reshuffling as counts change.
-  const categoryCards = [
-    ...CATEGORY_KEYS,
-    ...(categoryCounts.default > 0 ? ["default"] : []),
-  ].map((category) => ({
-    key: category,
-    title: CATEGORY_LABELS[category],
-    value: categoryCounts[category] || 0,
-    icon: CATEGORY_ICONS[category] || CATEGORY_ICONS.default,
-    iconClass: CATEGORY_ICON_CLASSES[category] || CATEGORY_ICON_CLASSES.default,
-  }));
+  const CATEGORY_GROUPS = [
+    {
+      key: "couples",
+      title: "Couples",
+      categories: ["wedding", "prenup", "couple-shoot"],
+    },
+    {
+      key: "family",
+      title: "Family",
+      categories: ["family-milestones", "baptism"],
+    },
+    {
+      key: "portraits",
+      title: "Portraits",
+      categories: ["portrait-lifestyle"],
+    },
+    {
+      key: "events",
+      title: "Events",
+      categories: ["events-performance"],
+    },
+    {
+      key: "business",
+      title: "Business",
+      categories: [
+        "corporate-commercial",
+        "real-estate",
+        "product-business",
+      ],
+    },
+    {
+      key: "pets",
+      title: "Pets",
+      categories: ["pet-photography"],
+    },
+  ];
+
+  const categoryCards = CATEGORY_GROUPS.map((group) => {
+    const subcategories = group.categories.map((category) => ({
+      key: category,
+      title: CATEGORY_LABELS[category],
+      value: categoryCounts[category] || 0,
+      icon: CATEGORY_ICONS[category] || CATEGORY_ICONS.default,
+      iconClass:
+        CATEGORY_ICON_CLASSES[category] ||
+        CATEGORY_ICON_CLASSES.default,
+    }));
+
+    return {
+      key: group.key,
+      title: group.title,
+      value: subcategories.reduce(
+        (total, category) => total + category.value,
+        0
+      ),
+      icon: subcategories[0]?.icon || CATEGORY_ICONS.default,
+      iconClass:
+        subcategories[0]?.iconClass ||
+        CATEGORY_ICON_CLASSES.default,
+      subcategories,
+    };
+  });
+
+  // Add Other only when uncategorized events exist.
+  if (categoryCounts.default > 0) {
+    categoryCards.push({
+      key: "other",
+      title: "Other",
+      value: categoryCounts.default,
+      icon: CATEGORY_ICONS.default,
+      iconClass: CATEGORY_ICON_CLASSES.default,
+      subcategories: [
+        {
+          key: "default",
+          title: CATEGORY_LABELS.default,
+          value: categoryCounts.default,
+          icon: CATEGORY_ICONS.default,
+          iconClass: CATEGORY_ICON_CLASSES.default,
+        },
+      ],
+    });
+  }
 
   return (
     <div className="projects-container custom-scrollbar">
@@ -113,7 +185,7 @@ function ScheduleSummary({ events = [] }) {
           <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">
             By Category
           </p>
-          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 xl:grid-cols-11 gap-3">
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(180px,1fr))] gap-3">
             {categoryCards.map((card) => (
               <CategoryChip key={card.key} {...card} />
             ))}
@@ -149,33 +221,103 @@ function StatCard({ title, value, subtitle, icon, iconClass }) {
 // the responsive column counts above.
 // Every chip is always shown in full color, including categories with
 // 0 events, so the whole service lineup stays clearly visible.
-function CategoryChip({ title, value, icon, iconClass }) {
+
+function CategoryChip({
+  title,
+  value,
+  icon,
+  iconClass,
+  subcategories = [],
+}) {
   return (
-    <div
+    <details
       className="
+        group
         min-w-0
-        bg-slate-900
-        border
-        border-slate-700
+        w-full
+        bg-white dark:bg-slate-900
+        border border-slate-200 dark:border-slate-700
         rounded-xl
         p-3
-        hover:border-slate-600
-        transition
+        hover:border-slate-300 dark:hover:border-slate-500
+        hover:bg-slate-50 dark:hover:bg-slate-800/80
+        transition-all duration-200
       "
     >
-      <div className="flex items-center justify-between mb-2">
-        <div
-          className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm flex-shrink-0 ${iconClass}`}
-        >
-          {icon}
+      {/* Main category - always visible */}
+      <summary
+        className="
+          list-none
+          [&::-webkit-details-marker]:hidden
+          cursor-pointer
+          flex items-center justify-between gap-2
+          select-none
+          outline-none
+        "
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <div
+            className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm flex-shrink-0 ${iconClass}`}
+          >
+            {icon}
+          </div>
+
+          <p
+            className="
+              text-sm font-semibold
+              text-slate-800 dark:text-slate-200
+              truncate
+            "
+            title={title}
+          >
+            {title}
+          </p>
         </div>
-        <span className="text-xl font-bold text-white">{value}</span>
-      </div>
-      <p className="text-xs text-slate-300 leading-tight truncate" title={title}>
-        {title}
-      </p>
-    </div>
+
+        <div className="flex items-center gap-2 flex-shrink-0">
+          <span className="text-xl font-bold text-slate-900 dark:text-white tabular-nums">
+            {value}
+          </span>
+
+          {/* Expand / collapse arrow */}
+          <span
+            className="
+              text-slate-500 dark:text-slate-400
+              transition-transform duration-200
+              group-open:rotate-180
+            "
+            aria-hidden="true"
+          >
+            ▼
+          </span>
+        </div>
+      </summary>
+
+      {/* Subcategory details */}
+      {subcategories.length > 0 && (
+        <div className="space-y-2 border-t border-slate-200 dark:border-slate-700/70 pt-3 mt-3">
+          {subcategories.map((category) => (
+            <div
+              key={category.key}
+              className="flex items-center justify-between gap-2"
+            >
+              <span
+                className="text-xs text-slate-500 dark:text-slate-400 truncate"
+                title={category.title}
+              >
+                {category.title}
+              </span>
+
+              <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
+                {category.value}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </details>
   );
 }
+
 
 export default ScheduleSummary;

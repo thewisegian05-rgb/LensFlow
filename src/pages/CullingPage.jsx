@@ -19,6 +19,7 @@ import {
   FaFileImage,
   FaCrown,
   FaLayerGroup,
+  FaTags,
   FaCheckCircle,
   FaSearchPlus,
   FaThLarge,
@@ -54,8 +55,14 @@ import {
 } from "../lib/storageLimit";
 import ConfirmModal from "../components/Common/ConfirmModal";
 
+import CategoryAlbums from "../components/Culling/CategoryAlbums";
+import {
+  enqueueCategorization,
+  onPhotosCategorized,
+} from "../lib/categorizeManager";
+
 const API_BASE_URL = (
-  import.meta.env.VITE_API_URL || "http://lensflow-backend.up.railway.app"
+  import.meta.env.VITE_API_URL || "http://lensflow-backend.up.railway.app" || "http://127.0.0.1:8000"
 ).replace(/\/$/, "");
 
 const FILTERS = [
@@ -1456,7 +1463,7 @@ function CullingPage() {
       supabase
         .from("photos")
         .select(
-          "id, folder_id, file_name, storage_path, thumb_path, previewable, size_bytes, rating"
+          "id, folder_id, file_name, storage_path, thumb_path, previewable, size_bytes, rating, category, tags, categorized_at"
         )
         .eq("user_id", userId)
         .order("created_at", { ascending: false }),
@@ -1529,6 +1536,9 @@ function CullingPage() {
       fullUrl: null,
       previewable: p.previewable || isRawFileName(p.file_name),
       sizeLabel: p.size_bytes ? formatBytes(p.size_bytes) : null,
+      category: p.category || null,
+      tags: p.tags || [],
+      categorizedAt: p.categorized_at || null,
     }));
 
     const folderState = folderRows.map((f) => ({
@@ -2432,6 +2442,42 @@ function CullingPage() {
     setBestPicks(saved);
   }, [aiResults]);
 
+  // Apply results as each categorized chunk finishes.
+  useEffect(() => {
+    return onPhotosCategorized((results) => {
+      const byId = new Map(results.map((r) => [r.photo_id, r]));
+      setPhotos((prev) =>
+        prev.map((photo) => {
+          const result = byId.get(photo.id);
+          return result
+            ? {
+                ...photo,
+                category: result.category,
+                tags: result.tags,
+                categorizedAt: result.categorized_at,
+              }
+            : photo;
+        })
+      );
+    });
+  }, []);
+
+  // Backlog: queue any photo that has never been categorized (older uploads,
+  // or uploads from before this feature). The manager de-duplicates.
+  useEffect(() => {
+    if (!user || dataLoading || photos.length === 0) return;
+
+    const culledIds = new Set(
+      folders.filter((f) => f.name.toLowerCase() === "culled").map((f) => f.id)
+    );
+
+    const missing = photos
+      .filter((p) => !p.categorizedAt && !culledIds.has(p.folderId))
+      .map((p) => p.id);
+
+    if (missing.length > 0) enqueueCategorization(missing);
+  }, [photos, folders, user, dataLoading]);
+
   // Toggle one photo as a keeper without affecting the others in its group.
   async function toggleKeeper(setId, imageId) {
     if (!user) return;
@@ -2727,7 +2773,25 @@ function CullingPage() {
           <FaClone className="text-xs" />
           Duplicates
         </button>
+
+        <button
+          type="button"
+          onClick={() => switchModeWithAnimation("albums")}
+          className={`-mb-px flex items-center gap-2 border-b-2 px-4 py-3 text-sm font-semibold transition-colors
+            ${
+              mode === "albums"
+                ? "border-sky-500 text-slate-900 dark:text-white"
+                : "border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-500 dark:hover:text-slate-300"
+            }
+            bg-transparent shadow-none outline-none
+          `}
+        >
+          <FaTags className="text-xs" />
+          Albums
+        </button>
       </div>
+
+      
 
       {/* ============ CULL MODE ============ */}
       {mode === "cull" && (
@@ -3684,6 +3748,15 @@ function CullingPage() {
                                 Clear photographer decision
                               </button>
                             )}
+                            {mode === "albums" && (
+                              <div
+                                className={`transform-gpu transition-all duration-300 ease-out ${
+                                  tabContentVisible ? "translate-y-0 opacity-100" : "translate-y-2 opacity-0"
+                                }`}
+                              >
+                                <CategoryAlbums photos={photos} folders={folders} />
+                              </div>
+                            )}
                           </div>
                         </div>
                       </aside>
@@ -4213,6 +4286,15 @@ function CullingPage() {
           </div>
         </div>,
         document.body
+      )}
+      {mode === "albums" && (
+        <div
+          className={`transform-gpu transition-all duration-300 ease-out ${
+            tabContentVisible ? "translate-y-0 opacity-100" : "translate-y-2 opacity-0"
+          }`}
+        >
+          <CategoryAlbums photos={photos} folders={folders} />
+        </div>
       )}
     </div>
   );

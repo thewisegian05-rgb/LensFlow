@@ -1,3 +1,6 @@
+import threading
+from datetime import datetime, timezone
+from smart_categorizer import categorize_photo
 import os
 import time
 import shutil
@@ -6,7 +9,7 @@ from uuid import uuid4
 from pathlib import Path
 from io import BytesIO
 import rawpy
-from PIL import Image
+from PIL import Image, ImageOps
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -109,6 +112,7 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:5173",
         "http://127.0.0.1:5173",
+        "http://127.0.0.1:8000",
         "https://lensflow.space",
         "https://www.lensflow.space",
     ],
@@ -833,7 +837,11 @@ def export_folder(
                 thumb_path,
                 previewable,
                 size_bytes,
-                rating
+                rating,
+                category,
+                tags,
+                category_scores,
+                categorized_at
                 """
             )
             .eq("folder_id", raw_folder_id)
@@ -988,6 +996,10 @@ def export_folder(
                     "size_bytes": photo.get("size_bytes"),
                     "previewable": photo.get("previewable", False),
                     "rating": "star",
+                    "category": photo.get("category"),
+                    "tags": photo.get("tags") or [],
+                    "category_scores": photo.get("category_scores"),
+                    "categorized_at": photo.get("categorized_at"),
                 }
                 insert_photo_response = (
                     user_supabase
@@ -1076,6 +1088,144 @@ def export_folder(
             status_code=500,
             detail=str(error),
         ) from error
+
+class CategorizeRequest(BaseModel):
+    """Photos the frontend wants categorized (sent in small chunks)."""
+    photo_ids: list[str]
+
+
+MAX_CATEGORIZE_BATCH = 20
+
+# Serializes categorization requests so several uploads at once can't pile
+# CLIP inference on top of each other and exhaust memory.
+CATEGORIZE_LOCK = threading.Lock()
+
+
+def prepare_categorization_image(
+    user_supabase: Client,
+    photo: dict,
+    user_id: str,
+    temp_dir: Path,
+) -> Path:
+    """
+    Build a small JPEG that is cheap to classify.
+
+    Preference order:
+      1. the stored thumbnail (fast, already browser-friendly)
+      2. for RAW files without one, generate the preview first
+      3. otherwise the original, downscaled
+    """
+    temp_dir.mkdir(parents=True, exist_ok=True)
+
+    thumb_path = photo.get("thumb_path")
+    if not thumb_path and is_raw_file_name(photo["file_name"]):
+        thumb_path = generate_raw_thumbnail(user_supabase, photo, user_id)
+
+    source_path = thumb_path or photo["storage_path"]
+    file_bytes = user_supabase.storage.from_("photos").download(source_path)
+
+    output_path = temp_dir / f"{photo['id']}.jpg"
+    with Image.open(BytesIO(file_bytes)) as image:
+        image = ImageOps.exif_transpose(image).convert("RGB")  # phone photos are often rotated by EXIF
+        image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+        image.save(output_path, format="JPEG", quality=92)
+
+    return output_path
+
+
+@app.post("/categorize")
+def categorize(
+    request: CategorizeRequest,
+    authorization: str | None = Header(default=None),
+    x_refresh_token: str | None = Header(default=None),
+):
+    """
+    Categorize a small batch of photos and save the result on each photo row.
+    The frontend sends chunks of about 10 and shows results as each chunk finishes.
+    """
+    try:
+        user, user_supabase = get_authenticated_client(
+            authorization,
+            x_refresh_token,
+        )
+        user_id = str(user.id)
+
+        photo_ids = list(dict.fromkeys(request.photo_ids))  # de-duplicate, keep order
+        if not photo_ids:
+            return {"success": True, "results": [], "failed": []}
+        if len(photo_ids) > MAX_CATEGORIZE_BATCH:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Send at most {MAX_CATEGORIZE_BATCH} photos per request.",
+            )
+
+        response = (
+            user_supabase
+            .table("photos")
+            .select("id, folder_id, file_name, storage_path, thumb_path")
+            .in_("id", photo_ids)
+            .eq("user_id", user_id)
+            .execute()
+        )
+        photos = response.data or []
+
+        results = []
+        failed = [pid for pid in photo_ids if pid not in {p["id"] for p in photos}]
+
+        run_temp_dir = TEMP_DIR / f"categorize_{uuid4().hex}"
+        try:
+            with CATEGORIZE_LOCK:
+                for photo in photos:
+                    try:
+                        image_path = prepare_categorization_image(
+                            user_supabase, photo, user_id, run_temp_dir
+                        )
+                        result = categorize_photo(image_path)
+                        categorized_at = datetime.now(timezone.utc).isoformat()
+
+                        (
+                            user_supabase
+                            .table("photos")
+                            .update({
+                                "category": result["category"],
+                                "tags": result["tags"],
+                                "category_scores": result["scores"],
+                                "categorized_at": categorized_at,
+                            })
+                            .eq("id", photo["id"])
+                            .eq("user_id", user_id)
+                            .execute()
+                        )
+
+                        results.append({
+                            "photo_id": photo["id"],
+                            "category": result["category"],
+                            "tags": result["tags"],
+                            "categorized_at": categorized_at,
+                        })
+                        print(
+                            f"CATEGORIZED {photo['file_name']}: "
+                            f"{result['category']} {result['tags']} "
+                            f"(faces={result['face_count']})"
+                        )
+                    except Exception as photo_error:
+                        print(
+                            "CATEGORIZE ERROR for",
+                            photo.get("file_name"),
+                            repr(photo_error),
+                        )
+                        failed.append(photo["id"])
+        finally:
+            shutil.rmtree(run_temp_dir, ignore_errors=True)
+
+        return {"success": True, "results": results, "failed": failed}
+
+    except HTTPException:
+        raise
+    except Exception as error:
+        print("CATEGORIZE ENDPOINT ERROR:", repr(error))
+        raise HTTPException(status_code=500, detail=str(error)) from error
+    
 @app.post("/generate-preview")
 def generate_preview(
     request: dict,

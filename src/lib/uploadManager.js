@@ -7,6 +7,8 @@ import {
   formatBytes,
 } from "./photoStorage";
 
+import { enqueueCategorization } from "./categorizeManager";
+
 /*
   Background upload manager.
 
@@ -270,6 +272,7 @@ async function uploadOne({ file, userId, folderId }) {
   // If the page is open it adds the photo to the grid; if not,
   // the photo is simply loaded from the database next time.
   photoSubscribers.forEach((fn) => fn(photo));
+  enqueueCategorization([row.id]);
 
   return true;
 }

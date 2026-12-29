@@ -189,6 +189,14 @@ def detect_faces(image_path):
     )
     variants.append((upscaled, scale))
 
+    # Additional 2x upscaling for smaller faces.
+    scale_2x = 2.0
+    upscaled_2x = cv2.resize(
+        rgb_original, None, fx=scale_2x, fy=scale_2x,
+        interpolation=cv2.INTER_CUBIC,
+    )
+    variants.append((upscaled_2x, scale_2x))
+
     # Gentle unsharp masking plus local contrast enhancement can help
     # detection on soft or low-contrast faces; sharpness is measured on the
     # untouched original image later, not on this enhanced copy.

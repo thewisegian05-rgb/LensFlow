@@ -10,6 +10,9 @@ import {
   FaCoins,
   FaCalendarCheck,
   FaInbox,
+  FaChevronDown,
+  FaCheck,
+  FaRegCalendarAlt,
 } from "react-icons/fa";
 
 import UpcomingSchedule from "./UpcomingSchedule";
@@ -24,6 +27,74 @@ const peso = (n) => `₱${Math.round(Number(n) || 0).toLocaleString("en-PH")}`;
 
 function plural(count, word) {
   return `${count} ${word}${count === 1 ? "" : "s"}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Period filter                                                       */
+/* ------------------------------------------------------------------ */
+const PERIODS = [
+  { key: "today", label: "Today" },
+  { key: "yesterday", label: "Yesterday" },
+  { key: "week", label: "This week" },
+  { key: "month", label: "This month" },
+  { key: "lastMonth", label: "Last month" },
+  { key: "year", label: "This year" },
+  { key: "lastYear", label: "Last year" },
+  { key: "all", label: "All time" },
+];
+
+const PERIOD_STORAGE_KEY = "dashboard.period";
+
+const addDays = (date, n) =>
+  new Date(date.getFullYear(), date.getMonth(), date.getDate() + n);
+
+// Returns [start, end) for a period, or null for "all time".
+// Weeks run Monday to Sunday.
+function getRange(key) {
+  const now = new Date();
+  const day = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const y = now.getFullYear();
+  const m = now.getMonth();
+
+  switch (key) {
+    case "today":
+      return [day, addDays(day, 1)];
+    case "yesterday":
+      return [addDays(day, -1), day];
+    case "week": {
+      const start = addDays(day, -((day.getDay() + 6) % 7));
+      return [start, addDays(start, 7)];
+    }
+    case "month":
+      return [new Date(y, m, 1), new Date(y, m + 1, 1)];
+    case "lastMonth":
+      return [new Date(y, m - 1, 1), new Date(y, m, 1)];
+    case "year":
+      return [new Date(y, 0, 1), new Date(y + 1, 0, 1)];
+    case "lastYear":
+      return [new Date(y - 1, 0, 1), new Date(y, 0, 1)];
+    default:
+      return null;
+  }
+}
+
+function rangeLabel(key) {
+  const range = getRange(key);
+  if (!range) return "Every date on record";
+
+  const first = range[0];
+  const last = addDays(range[1], -1);
+  const short = { month: "short", day: "numeric" };
+  const full = { month: "short", day: "numeric", year: "numeric" };
+
+  if (first.getTime() === last.getTime()) {
+    return first.toLocaleDateString("en-US", full);
+  }
+
+  return `${first.toLocaleDateString("en-US", short)} – ${last.toLocaleDateString(
+    "en-US",
+    full
+  )}`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -150,16 +221,120 @@ function Reveal({ delay = 0, className = "", children }) {
   );
 }
 
+/* Dropdown for choosing the overview period */
+function PeriodDropdown({ value, onChange }) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef(null);
+
+  // Close when clicking outside or pressing Escape.
+  useEffect(() => {
+    if (!open) return;
+
+    const onDown = (e) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) {
+        setOpen(false);
+      }
+    };
+
+    const onKey = (e) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const current = PERIODS.find((p) => p.key === value) || PERIODS[3];
+
+  return (
+    <div ref={wrapRef} className="relative">
+      <button
+        type="button"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+        className={`flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium text-slate-200 transition focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 ${
+          open
+            ? "border-sky-400/60 bg-slate-800"
+            : "border-slate-700 bg-slate-800/60 hover:border-slate-600"
+        }`}
+      >
+        <FaRegCalendarAlt className="text-[11px] text-sky-400" />
+        {current.label}
+        <FaChevronDown
+          className={`text-[9px] text-slate-500 transition-transform duration-200 ${
+            open ? "rotate-180" : ""
+          }`}
+        />
+      </button>
+
+      {open && (
+        <ul
+          role="listbox"
+          aria-label="Overview period"
+          className="absolute left-0 z-30 mt-1.5 w-44 overflow-hidden rounded-lg border border-slate-700 bg-slate-900 py-1 shadow-xl shadow-black/40"
+        >
+          {PERIODS.map((p) => {
+            const active = p.key === value;
+
+            return (
+              <li
+                key={p.key}
+                role="option"
+                aria-selected={active}
+                className={p.key === "all" ? "mt-1 border-t border-slate-800 pt-1" : ""}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChange(p.key);
+                    setOpen(false);
+                  }}
+                  className={`flex w-full items-center justify-between px-3 py-1.5 text-left text-xs transition ${
+                    active
+                      ? "bg-sky-500/10 font-semibold text-sky-300"
+                      : "text-slate-300 hover:bg-slate-800 hover:text-white"
+                  }`}
+                >
+                  {p.label}
+                  {active && <FaCheck className="text-[10px]" />}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function Dashboard() {
   const { reportPageReady, routeKey } = useOutletContext();
+
+  // Which period the Clients / Collected / To Collect cards cover.
+  const [period, setPeriod] = useState(() => {
+    try {
+      const saved = localStorage.getItem(PERIOD_STORAGE_KEY);
+      return PERIODS.some((p) => p.key === saved) ? saved : "month";
+    } catch {
+      return "month";
+    }
+  });
 
   const [stats, setStats] = useState({
     clientsToday: 0,
     pendingClients: 0,
     editing: 0,
     totalFolders: 0,
-    monthFees: null,
-    upcomingFees: null,
+    periodClients: null, // distinct clients with events in the period
+    periodEvents: 0, // events in the period
+    collectedFees: null, // cash received in the period
+    upcomingFees: null, // balance still owed on events in the period
     heldDownpayments: 0,
     requests: null, // new requests (waiting for a quote or a downpayment)
     cancelRequests: 0, // booked events the client asked to cancel
@@ -168,6 +343,10 @@ function Dashboard() {
   // Bumped on every refresh so the sections below reload too.
   const [refreshTick, setRefreshTick] = useState(0);
 
+  // Ignore results from an older request when the period changes quickly.
+  const requestId = useRef(0);
+  const firstLoad = useRef(true);
+
   // Tell the layout the page has finished its first load.
   useEffect(() => {
     if (!loadingStats) {
@@ -175,9 +354,30 @@ function Dashboard() {
     }
   }, [loadingStats, reportPageReady, routeKey]);
 
+  const choosePeriod = (key) => {
+    setPeriod(key);
+
+    try {
+      localStorage.setItem(PERIOD_STORAGE_KEY, key);
+    } catch {
+      /* storage unavailable, the choice just won't be remembered */
+    }
+  };
+
   // `silent` refreshes the numbers without the loading skeleton.
-  const fetchStats = useCallback(async (silent = false) => {
+  const fetchStats = useCallback(
+    async (silent = false) => {
+      const myRequest = ++requestId.current;
+
       if (!silent) setLoadingStats(true);
+
+      const range = getRange(period);
+
+      const inRange = (iso) => {
+        if (!range) return true;
+        const t = new Date(iso).getTime();
+        return t >= range[0].getTime() && t < range[1].getTime();
+      };
 
       const { data: projects, error: projectsError } = await supabase
         .from("projects")
@@ -241,34 +441,31 @@ function Dashboard() {
         return;
       }
 
-      // Money. "Collected" is cash actually received this month (by payment date).
-      // "To collect" is what clients still owe. Not essential, so a failure
-      // here just shows a dash.
-      const startOfMonth = new Date(
-        startOfToday.getFullYear(),
-        startOfToday.getMonth(),
-        1
-      );
-      const startOfNextMonth = new Date(
-        startOfToday.getFullYear(),
-        startOfToday.getMonth() + 1,
-        1
-      );
-
-      let monthFees = null;
+      // Money and clients for the selected period. "Collected" is cash
+      // actually received in the period (by payment date). "To collect" is
+      // what clients still owe on events in the period. Not essential, so a
+      // failure here just shows a dash.
+      let collectedFees = null;
       let upcomingFees = null;
       let heldDownpayments = 0;
+      let periodClients = null;
+      let periodEvents = 0;
 
-      const { data: monthPayments, error: monthPayError } = await supabase
-        .from("event_payments")
-        .select("amount")
-        .gte("paid_at", startOfMonth.toISOString())
-        .lt("paid_at", startOfNextMonth.toISOString());
+      let paymentsQuery = supabase.from("event_payments").select("amount");
 
-      if (monthPayError) {
-        console.error("Failed to load collected fees:", monthPayError.message);
+      if (range) {
+        paymentsQuery = paymentsQuery
+          .gte("paid_at", range[0].toISOString())
+          .lt("paid_at", range[1].toISOString());
+      }
+
+      const { data: periodPayments, error: periodPayError } =
+        await paymentsQuery;
+
+      if (periodPayError) {
+        console.error("Failed to load collected fees:", periodPayError.message);
       } else {
-        monthFees = monthPayments.reduce(
+        collectedFees = periodPayments.reduce(
           (sum, row) => sum + (Number(row.amount) || 0),
           0
         );
@@ -276,16 +473,21 @@ function Dashboard() {
 
       const { data: allEvents, error: allEventsError } = await supabase
         .from("schedule_events")
-        .select("talent_fee, start_time, status, event_payments(amount)");
+        .select("client, talent_fee, start_time, status, event_payments(amount)");
 
       if (allEventsError) {
         console.error("Failed to load balances:", allEventsError.message);
       } else {
         const nowMs = Date.now();
+        const clientSet = new Set();
         upcomingFees = 0;
 
         allEvents.forEach((ev) => {
           if (ev.status === "cancelled") return; // downpayment kept, nothing owed
+          if (!inRange(ev.start_time)) return;
+
+          periodEvents += 1;
+          if (ev.client) clientSet.add(ev.client);
 
           const collected = (ev.event_payments || []).reduce(
             (sum, p) => sum + (Number(p.amount) || 0),
@@ -297,6 +499,8 @@ function Dashboard() {
           // Money already received for shoots that have not happened yet.
           if (new Date(ev.start_time).getTime() > nowMs) heldDownpayments += collected;
         });
+
+        periodClients = clientSet.size;
       }
 
       // Client booking requests that need your attention.
@@ -330,27 +534,37 @@ function Dashboard() {
         cancelRequests = cancelCount || 0;
       }
 
+      // A newer request (different period) has started; drop this result.
+      if (myRequest !== requestId.current) return;
+
       setStats({
         clientsToday,
         pendingClients,
         editing,
         totalFolders: folderCount || 0,
-        monthFees,
+        periodClients,
+        periodEvents,
+        collectedFees,
         upcomingFees,
         heldDownpayments,
         requests,
         cancelRequests,
       });
       setLoadingStats(false);
-  }, []);
+    },
+    [period]
+  );
 
   const refreshAll = useCallback(() => {
     fetchStats(true);
     setRefreshTick((t) => t + 1);
   }, [fetchStats]);
 
+  // Show the skeleton on the very first load only. Changing the period
+  // refreshes the numbers quietly and counts from the old value.
   useEffect(() => {
-    fetchStats();
+    fetchStats(!firstLoad.current);
+    firstLoad.current = false;
   }, [fetchStats]);
 
   // Keep the dashboard current without a page reload: when you come back to
@@ -368,8 +582,8 @@ function Dashboard() {
     };
   }, [refreshAll]);
 
-  // Total Clients = Clients Today + Pending Clients
-  const totalClients = stats.clientsToday + stats.pendingClients;
+  const periodLabel =
+    PERIODS.find((p) => p.key === period)?.label || "This month";
 
   // Booking Requests card = new requests + cancellation requests
   const totalRequests =
@@ -449,13 +663,32 @@ function Dashboard() {
           <span className="text-xs text-slate-500">Live from your schedule</span>
         </header>
 
+        {/* Period filter */}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-slate-800 bg-slate-900/60 px-5 py-3">
+          <PeriodDropdown value={period} onChange={choosePeriod} />
+
+          <p className="text-xs text-slate-500">
+            <span className="font-medium text-slate-300">
+              {rangeLabel(period)}
+            </span>
+            <span className="hidden sm:inline">
+              {" "}
+              · applies to Clients, Collected and To Collect
+            </span>
+          </p>
+        </div>
+
         <div className="grid grid-cols-1 gap-px bg-slate-800 sm:grid-cols-2 lg:grid-cols-4">
           <StatCell
             index={0}
             loading={loadingStats}
-            title="Total Clients"
-            value={totalClients}
-            subtitle={totalClients === 0 ? "No clients yet" : "Today + upcoming"}
+            title="Clients"
+            value={stats.periodClients}
+            subtitle={
+              stats.periodEvents === 0
+                ? `No events · ${periodLabel}`
+                : `${plural(stats.periodEvents, "event")} · ${periodLabel}`
+            }
             dot="bg-teal-400"
             icon={<FaUsers />}
             iconClass="bg-teal-500/10 text-teal-400"
@@ -493,10 +726,10 @@ function Dashboard() {
           <StatCell
             index={4}
             loading={loadingStats}
-            title="Collected This Month"
-            value={stats.monthFees}
+            title="Collected"
+            value={stats.collectedFees}
             format={(n) => `₱${n.toLocaleString("en-PH")}`}
-            subtitle="Cash received this month"
+            subtitle={`Cash received · ${periodLabel}`}
             dot="bg-emerald-400"
             icon={<FaCoins />}
             iconClass="bg-emerald-500/10 text-emerald-400"
@@ -510,7 +743,7 @@ function Dashboard() {
             subtitle={
               stats.heldDownpayments > 0
                 ? `${peso(stats.heldDownpayments)} held as downpayments`
-                : "Balance owed on events"
+                : `Balance owed · ${periodLabel}`
             }
             dot="bg-orange-400"
             icon={<FaCalendarCheck />}

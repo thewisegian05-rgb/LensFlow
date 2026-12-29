@@ -11,6 +11,7 @@ import {
   FaUser,
 } from "react-icons/fa";
 import { supabase } from "../lib/supabaseClient";
+import { syncClientStatus } from "../lib/eventCompletion";
 
 import {
   getEventCategory,
@@ -30,6 +31,12 @@ const SKELETON_COUNT = 3;
 // ONE size for both the loading skeleton and the real card, so the
 // boxes never change size when the data pops in.
 const CARD_SIZE = "h-28"; // 7rem = 112px
+
+const peso = (n) =>
+  `₱${Number(n || 0).toLocaleString("en-PH", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  })}`;
 
 /* ============ Stages (in order) ============ */
 const STAGES = [
@@ -79,6 +86,7 @@ const STAGES = [
 
 const STAGE_INDEX = Object.fromEntries(STAGES.map((s, i) => [s.key, i]));
 const SHOOT_COMPLETED_INDEX = STAGE_INDEX["shoot-completed"];
+const COMPLETED_INDEX = STAGE_INDEX["completed"];
 
 /* ============ Helpers ============ */
 function todayString() {
@@ -123,6 +131,7 @@ function isFutureEvent(item) {
 function sortProjects(a, b) {
   return (a.start_time || "").localeCompare(b.start_time || "");
 }
+
 
 /* ============ Loading placeholder ============ */
 
@@ -329,6 +338,11 @@ function WorkflowPage() {
   // Backward move waiting for the user's confirmation: { id, targetIndex }
   const [pendingMove, setPendingMove] = useState(null);
 
+  // Move to Completed with an unpaid balance, waiting for the user's choice:
+  // { id, targetIndex, fee, paid, balance }
+  const [pendingPayment, setPendingPayment] = useState(null);
+  const [recordingPayment, setRecordingPayment] = useState(false);
+
   /* ---- auth ---- */
   useEffect(() => {
     supabase.auth.getUser().then(({ data }) => {
@@ -390,6 +404,8 @@ function WorkflowPage() {
         call_time: row.call_time || null,
         event_date: new Date(row.start_time).toLocaleDateString("en-CA"),
         time: formatTime(row.start_time),
+        talent_fee: Number(row.talent_fee) || 0,
+        client_id: row.client_id || null,
         stage: deriveStage(row, linked?.stage),
       };
     });
@@ -470,13 +486,19 @@ function WorkflowPage() {
 
         if (projectErr) console.error("Failed to sync linked project:", projectErr);
       }
+
+      // Reaching (or leaving) Completed changes the client's status too.
+      if (stage === "completed" || previous === "completed") {
+        syncClientStatus(item.client_id);
+      }
     },
     [projects]
   );
 
-  /* ---- ask for confirmation first when moving a card backwards ---- */
+  /* ---- ask for confirmation first when moving a card backwards,
+          or when completing an event that still has a balance ---- */
   const requestMove = useCallback(
-    (id, targetIndex) => {
+    async (id, targetIndex) => {
       const item = projects.find((p) => p.id === id);
       if (!item) return;
 
@@ -484,6 +506,41 @@ function WorkflowPage() {
       if (targetIndex < STAGE_INDEX[item.stage]) {
         setPendingMove({ id, targetIndex });
         return;
+      }
+
+      // Moving to Completed -> if money is still owed, ask whether it was received.
+      if (
+        targetIndex === COMPLETED_INDEX &&
+        item.stage !== "completed" &&
+        !isFutureEvent(item) &&
+        item.talent_fee > 0
+      ) {
+        const { data: payments, error: paymentsError } = await supabase
+          .from("event_payments")
+          .select("amount")
+          .eq("event_id", id);
+
+        if (paymentsError) {
+          // Don't block the move if the payments can't be read.
+          console.error("Could not check payments:", paymentsError);
+        } else {
+          const paid = (payments || []).reduce(
+            (sum, row) => sum + (Number(row.amount) || 0),
+            0
+          );
+          const balance = Math.max(item.talent_fee - paid, 0);
+
+          if (balance > 0) {
+            setPendingPayment({
+              id,
+              targetIndex,
+              fee: item.talent_fee,
+              paid,
+              balance,
+            });
+            return;
+          }
+        }
       }
 
       moveProject(id, targetIndex);
@@ -496,6 +553,34 @@ function WorkflowPage() {
     setPendingMove(null);
   }
 
+  // `record` true: save the balance as a received payment, then complete.
+  // `record` false: complete without recording any payment.
+  async function confirmCompletion(record) {
+    if (!pendingPayment || recordingPayment) return;
+
+    const { id, targetIndex } = pendingPayment;
+
+    if (record) {
+      setRecordingPayment(true);
+
+      const { error: paymentError } = await supabase.rpc("record_balance_payment", {
+        p_event_id: id,
+      });
+
+      setRecordingPayment(false);
+
+      if (paymentError) {
+        console.error("Could not record balance payment:", paymentError);
+        setError(paymentError.message || "Could not record the payment.");
+        setPendingPayment(null);
+        return;
+      }
+    }
+
+    setPendingPayment(null);
+    moveProject(id, targetIndex);
+  }
+
   // Close the confirmation with the Escape key.
   useEffect(() => {
     if (!pendingMove) return;
@@ -505,6 +590,15 @@ function WorkflowPage() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [pendingMove]);
+
+  useEffect(() => {
+    if (!pendingPayment) return;
+    const onKeyDown = (e) => {
+      if (e.key === "Escape" && !recordingPayment) setPendingPayment(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pendingPayment, recordingPayment]);
 
   /* ---- drag & drop ---- */
   function handleDragStart(e, id) {
@@ -550,9 +644,12 @@ function WorkflowPage() {
     );
   }
 
-  // Data for the confirmation dialog
+  // Data for the confirmation dialogs
   const pendingItem = pendingMove ? projects.find((p) => p.id === pendingMove.id) : null;
   const pendingTarget = pendingMove ? STAGES[pendingMove.targetIndex] : null;
+  const paymentItem = pendingPayment
+    ? projects.find((p) => p.id === pendingPayment.id)
+    : null;
 
   return (
     <MotionConfig reducedMotion="user">
@@ -781,6 +878,123 @@ function WorkflowPage() {
                         className="rounded-xl border border-transparent bg-sky-500 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-400"
                       >
                         Yes, bring it back
+                      </button>
+                    </div>
+                  </motion.div>
+                </motion.div>
+              )}
+            </AnimatePresence>,
+            document.body
+          )}
+
+        {/* Completing an event that still has an unpaid balance. */}
+        {typeof document !== "undefined" &&
+          createPortal(
+            <AnimatePresence>
+              {pendingPayment && paymentItem && (
+                <motion.div
+                  key="confirm-payment"
+                  className="fixed inset-0 z-[150] flex items-center justify-center bg-black/75 p-4 backdrop-blur-md"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.22, ease: SMOOTH_EASE }}
+                  onClick={() => {
+                    if (!recordingPayment) setPendingPayment(null);
+                  }}
+                >
+                  <motion.div
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="confirm-payment-title"
+                    aria-describedby="confirm-payment-description"
+                    onClick={(e) => e.stopPropagation()}
+                    initial={{ opacity: 0, scale: 0.96, y: 12 }}
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.97, y: 10 }}
+                    transition={{ duration: 0.3, ease: SMOOTH_EASE }}
+                    className="relative flex w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-2xl dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                  >
+                    <div className="flex items-start justify-between gap-4 border-b border-slate-200 bg-slate-50 px-6 py-4 dark:border-slate-800 dark:bg-slate-900">
+                      <div className="min-w-0">
+                        <h3
+                          id="confirm-payment-title"
+                          className="text-lg font-bold text-slate-900 dark:text-white"
+                        >
+                          Did you receive the balance?
+                        </h3>
+                        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                          Completing this event.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setPendingPayment(null)}
+                        disabled={recordingPayment}
+                        aria-label="Close confirmation"
+                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border-0 bg-transparent p-0 text-slate-500 shadow-none transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
+                      >
+                        <FiX aria-hidden="true" />
+                      </button>
+                    </div>
+
+                    <div className="bg-white px-6 py-6 dark:bg-slate-900">
+                      <p
+                        id="confirm-payment-description"
+                        className="break-words text-sm leading-6 text-slate-600 dark:text-slate-300"
+                      >
+                        &ldquo;{paymentItem.name}&rdquo; still has an unpaid balance.
+                        Record it as received to add it to your Dashboard.
+                      </p>
+
+                      <dl className="mt-4 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm dark:border-slate-700 dark:bg-slate-800/50">
+                        <div className="flex items-center justify-between gap-3">
+                          <dt className="text-slate-500 dark:text-slate-400">Agreed fee</dt>
+                          <dd className="font-semibold text-slate-700 dark:text-slate-200">
+                            {peso(pendingPayment.fee)}
+                          </dd>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-3">
+                          <dt className="text-slate-500 dark:text-slate-400">Already received</dt>
+                          <dd className="font-semibold text-slate-700 dark:text-slate-200">
+                            {peso(pendingPayment.paid)}
+                          </dd>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-3 border-t border-slate-200 pt-2 dark:border-slate-700">
+                          <dt className="font-semibold text-slate-900 dark:text-white">Balance</dt>
+                          <dd className="text-base font-bold text-emerald-600 dark:text-emerald-400">
+                            {peso(pendingPayment.balance)}
+                          </dd>
+                        </div>
+                      </dl>
+                    </div>
+
+                    <div className="flex flex-wrap justify-end gap-3 border-t border-slate-200 bg-slate-50 px-6 py-4 dark:border-slate-800 dark:bg-slate-900">
+                      <button
+                        type="button"
+                        onClick={() => setPendingPayment(null)}
+                        disabled={recordingPayment}
+                        className="rounded-xl border border-slate-300 bg-transparent px-5 py-2.5 text-sm font-semibold text-slate-600 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => confirmCompletion(false)}
+                        disabled={recordingPayment}
+                        className="rounded-xl border border-slate-300 bg-transparent px-5 py-2.5 text-sm font-semibold text-slate-600 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        Complete without recording
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => confirmCompletion(true)}
+                        disabled={recordingPayment}
+                        className="rounded-xl border border-transparent bg-emerald-500 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-400 disabled:opacity-60"
+                      >
+                        {recordingPayment ? "Recording..." : "Record payment & complete"}
                       </button>
                     </div>
                   </motion.div>
